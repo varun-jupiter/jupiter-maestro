@@ -36,9 +36,12 @@ import maestro.cli.analytics.TestRunStartedEvent
 import maestro.cli.analytics.WorkspaceRunFailedEvent
 import maestro.cli.analytics.WorkspaceRunFinishedEvent
 import maestro.cli.analytics.WorkspaceRunStartedEvent
-import maestro.device.Device
-import maestro.device.DeviceService
+import maestro.cli.api.ApiClient
+import maestro.cli.auth.Auth
+import maestro.cli.insights.TestAnalysisManager
+import maestro.cli.model.FlowStatus
 import maestro.cli.model.TestExecutionSummary
+import maestro.cli.promotion.PromotionStateManager
 import maestro.cli.report.ReportFormat
 import maestro.cli.report.ReporterFactory
 import maestro.cli.report.TestDebugReporter
@@ -51,15 +54,13 @@ import maestro.cli.util.CiUtils
 import maestro.cli.util.EnvUtils
 import maestro.cli.util.FileUtils.isWebFlow
 import maestro.cli.util.PrintUtils
-import maestro.cli.insights.TestAnalysisManager
-import maestro.cli.view.greenBox
 import maestro.cli.view.box
-import maestro.cli.view.green
-import maestro.cli.api.ApiClient
-import maestro.cli.auth.Auth
-import maestro.cli.model.FlowStatus
 import maestro.cli.view.cyan
-import maestro.cli.promotion.PromotionStateManager
+import maestro.cli.view.green
+import maestro.cli.view.greenBox
+import maestro.device.Device
+import maestro.device.DeviceService
+import maestro.device.Platform
 import maestro.orchestra.error.ValidationError
 import maestro.orchestra.workspace.WorkspaceExecutionPlanner
 import maestro.orchestra.workspace.WorkspaceExecutionPlanner.ExecutionPlan
@@ -69,13 +70,13 @@ import org.slf4j.LoggerFactory
 import picocli.CommandLine
 import picocli.CommandLine.Option
 import java.io.File
+import java.net.ServerSocket
 import java.nio.file.Path
 import java.time.LocalDate
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.absolutePathString
 import kotlin.math.roundToInt
-import maestro.device.Platform
 
 @CommandLine.Command(
     name = "test",
@@ -226,7 +227,7 @@ class TestCommand : Callable<Int> {
         description = ["Device ID to run on explicitly, can be a comma separated list of IDs: --device \"Emulator_1,Emulator_2\" "],
     )
     var deviceId: String? = null
-    
+
     @CommandLine.Spec
     lateinit var commandSpec: CommandLine.Model.CommandSpec
 
@@ -235,14 +236,14 @@ class TestCommand : Callable<Int> {
 
     internal fun executionPlanIncludesWebFlow(plan: ExecutionPlan): Boolean {
         return plan.flowsToRun.any { it.toFile().isWebFlow() } ||
-               plan.sequence.flows.any { it.toFile().isWebFlow() }
+            plan.sequence.flows.any { it.toFile().isWebFlow() }
     }
 
     internal fun allFlowsAreWebFlow(plan: ExecutionPlan): Boolean {
-        if(plan.flowsToRun.isEmpty() && plan.sequence.flows.isEmpty()) return false
+        if (plan.flowsToRun.isEmpty() && plan.sequence.flows.isEmpty()) return false
         return (plan.flowsToRun.all { it.toFile().isWebFlow() } && plan.sequence.flows.all { it.toFile().isWebFlow() })
     }
-  
+
     override fun call(): Int {
         TestDebugReporter.install(
             debugOutputPathAsString = debugOutput,
@@ -295,17 +296,21 @@ class TestCommand : Callable<Int> {
         } catch (e: Exception) {
             // Track workspace failure for runtime errors
             if (flowCount > 1) {
-                Analytics.trackEvent(WorkspaceRunFailedEvent(
-                    error = e.message ?: "Unknown error occurred during workspace execution",
-                    flowCount = flowCount,
-                    platform = platform,
-                    deviceCount = deviceCount,
-                ))
+                Analytics.trackEvent(
+                    WorkspaceRunFailedEvent(
+                        error = e.message ?: "Unknown error occurred during workspace execution",
+                        flowCount = flowCount,
+                        platform = platform,
+                        deviceCount = deviceCount,
+                    )
+                )
             } else {
-                Analytics.trackEvent(TestRunFailedEvent(
-                    error = e.message ?: "Unknown error occurred during workspace execution",
-                    platform = platform,
-                ))
+                Analytics.trackEvent(
+                    TestRunFailedEvent(
+                        error = e.message ?: "Unknown error occurred during workspace execution",
+                        platform = platform,
+                    )
+                )
             }
             throw e
         }
@@ -344,120 +349,121 @@ class TestCommand : Callable<Int> {
     private fun resolveTestOutputDir(plan: ExecutionPlan): Path? {
         // Command line flag takes precedence
         testOutputDir?.let { return File(it).toPath() }
-        
+
         // Then check workspace config
         plan.workspaceConfig.testOutputDir?.let { return File(it).toPath() }
-        
+
         // No test output directory configured
         return null
     }
 
-    private fun handleSessions(debugOutputPath: Path, plan: ExecutionPlan, testOutputDir: Path?): Int = runBlocking(Dispatchers.IO) {
-        val requestedShards = shardSplit ?: shardAll ?: 1
-        if (requestedShards > 1 && plan.sequence.flows.isNotEmpty()) {
-            error("Cannot run sharded tests with sequential execution")
-        }
+    private fun handleSessions(debugOutputPath: Path, plan: ExecutionPlan, testOutputDir: Path?): Int =
+        runBlocking(Dispatchers.IO) {
+            val requestedShards = shardSplit ?: shardAll ?: 1
+            if (requestedShards > 1 && plan.sequence.flows.isNotEmpty()) {
+                error("Cannot run sharded tests with sequential execution")
+            }
 
-        val onlySequenceFlows = plan.sequence.flows.isNotEmpty() && plan.flowsToRun.isEmpty() // An edge case
-        val includeWeb = executionPlanIncludesWebFlow(plan);
+            val onlySequenceFlows = plan.sequence.flows.isNotEmpty() && plan.flowsToRun.isEmpty() // An edge case
+            val includeWeb = executionPlanIncludesWebFlow(plan);
 
-        if (includeWeb) {
-          PrintUtils.warn("Web support is in Beta. We would appreciate your feedback!\n")
-        }
+            if (includeWeb) {
+                PrintUtils.warn("Web support is in Beta. We would appreciate your feedback!\n")
+            }
 
-        val connectedDevices = DeviceService.listConnectedDevices(
-            includeWeb = includeWeb,
-            host = parent?.host,
-            port = parent?.port,
-        )
-        val availableDevicesIds = connectedDevices.map { it.instanceId }.toSet()
-        val deviceIds = getPassedOptionsDeviceIds(plan)
-            .filter { device ->
-                if (device !in availableDevicesIds) {
-                    throw CliError("Device $device was requested, but it is not connected.")
-                } else {
-                    true
+            val connectedDevices = DeviceService.listConnectedDevices(
+                includeWeb = includeWeb,
+                host = parent?.host,
+                port = parent?.port,
+            )
+            val availableDevicesIds = connectedDevices.map { it.instanceId }.toSet()
+            val deviceIds = getPassedOptionsDeviceIds(plan)
+                .filter { device ->
+                    if (device !in availableDevicesIds) {
+                        throw CliError("Device $device was requested, but it is not connected.")
+                    } else {
+                        true
+                    }
                 }
+                .ifEmpty {
+                    val platform = platform ?: parent?.platform
+                    connectedDevices
+                        .filter { platform == null || it.platform == Platform.fromString(platform) }
+                        .map { it.instanceId }.toSet()
+                }
+                .toList()
+
+            val missingDevices = requestedShards - deviceIds.size
+            if (missingDevices > 0) {
+                PrintUtils.warn("You have ${deviceIds.size} devices connected, which is not enough to run $requestedShards shards. Missing $missingDevices device(s).")
+                throw CliError("Not enough devices connected (${deviceIds.size}) to run the requested number of shards ($requestedShards).")
             }
-            .ifEmpty {
-                val platform = platform ?: parent?.platform
-                connectedDevices
-                    .filter { platform == null || it.platform == Platform.fromString(platform) }
-                    .map { it.instanceId }.toSet()
+
+            val effectiveShards = when {
+
+                onlySequenceFlows -> 1
+
+                shardAll == null -> requestedShards.coerceAtMost(plan.flowsToRun.size)
+
+                shardSplit == null -> requestedShards.coerceAtMost(deviceIds.size)
+
+                else -> 1
             }
-            .toList()
 
-        val missingDevices = requestedShards - deviceIds.size
-        if (missingDevices > 0) {
-            PrintUtils.warn("You have ${deviceIds.size} devices connected, which is not enough to run $requestedShards shards. Missing $missingDevices device(s).")
-            throw CliError("Not enough devices connected (${deviceIds.size}) to run the requested number of shards ($requestedShards).")
-        }
-
-        val effectiveShards = when {
-
-            onlySequenceFlows -> 1
-
-            shardAll == null -> requestedShards.coerceAtMost(plan.flowsToRun.size)
-
-            shardSplit == null -> requestedShards.coerceAtMost(deviceIds.size)
-
-            else -> 1
-        }
-
-        val warning = "Requested $requestedShards shards, " +
+            val warning = "Requested $requestedShards shards, " +
                 "but it cannot be higher than the number of flows (${plan.flowsToRun.size}). " +
                 "Will use $effectiveShards shards instead."
-        if (shardAll == null && requestedShards > plan.flowsToRun.size) PrintUtils.warn(warning)
+            if (shardAll == null && requestedShards > plan.flowsToRun.size) PrintUtils.warn(warning)
 
-        val chunkPlans = makeChunkPlans(plan, effectiveShards, onlySequenceFlows)
+            val chunkPlans = makeChunkPlans(plan, effectiveShards, onlySequenceFlows)
 
-        val flowCount = if (onlySequenceFlows) plan.sequence.flows.size else plan.flowsToRun.size
-        val message = when {
-            shardAll != null -> "Will run $effectiveShards shards, with all $flowCount flows in each shard"
-            shardSplit != null -> {
-                val flowsPerShard = (flowCount.toFloat() / effectiveShards).roundToInt()
-                val isApprox = flowCount % effectiveShards != 0
-                val prefix = if (isApprox) "approx. " else ""
-                "Will split $flowCount flows across $effectiveShards shards (${prefix}$flowsPerShard flows per shard)"
+            val flowCount = if (onlySequenceFlows) plan.sequence.flows.size else plan.flowsToRun.size
+            val message = when {
+                shardAll != null -> "Will run $effectiveShards shards, with all $flowCount flows in each shard"
+                shardSplit != null -> {
+                    val flowsPerShard = (flowCount.toFloat() / effectiveShards).roundToInt()
+                    val isApprox = flowCount % effectiveShards != 0
+                    val prefix = if (isApprox) "approx. " else ""
+                    "Will split $flowCount flows across $effectiveShards shards (${prefix}$flowsPerShard flows per shard)"
+                }
+
+                else -> null
+            }
+            message?.let { PrintUtils.info(it) }
+
+            // Show cloud promotion message if there are more than 5 tests (at most once per day)
+            if (flowCount > 5) {
+                showCloudFasterResultsPromotionMessageIfNeeded()
             }
 
-            else -> null
-        }
-        message?.let { PrintUtils.info(it) }
+            val results = (0 until effectiveShards).map { shardIndex ->
+                async(Dispatchers.IO + CoroutineName("shard-$shardIndex")) {
+                    runShardSuite(
+                        effectiveShards = effectiveShards,
+                        deviceIds = deviceIds,
+                        shardIndex = shardIndex,
+                        chunkPlans = chunkPlans,
+                        debugOutputPath = debugOutputPath,
+                        testOutputDir = testOutputDir,
+                    )
+                }
+            }.awaitAll()
 
-        // Show cloud promotion message if there are more than 5 tests (at most once per day)
-        if (flowCount > 5) {
-            showCloudFasterResultsPromotionMessageIfNeeded()
-        }
+            val passed = results.sumOf { it.first ?: 0 }
+            val total = results.sumOf { it.second ?: 0 }
+            val suites = results.mapNotNull { it.third }
 
-        val results = (0 until effectiveShards).map { shardIndex ->
-            async(Dispatchers.IO + CoroutineName("shard-$shardIndex")) {
-                runShardSuite(
-                    effectiveShards = effectiveShards,
-                    deviceIds = deviceIds,
-                    shardIndex = shardIndex,
-                    chunkPlans = chunkPlans,
-                    debugOutputPath = debugOutputPath,
-                    testOutputDir = testOutputDir,
-                )
+            // Show cloud debug promotion message if there are failures
+            if (passed != total) {
+                showCloudDebugPromotionMessageIfNeeded()
             }
-        }.awaitAll()
 
-        val passed = results.sumOf { it.first ?: 0 }
-        val total = results.sumOf { it.second ?: 0 }
-        val suites = results.mapNotNull { it.third }
+            suites.mergeSummaries()?.saveReport()
 
-        // Show cloud debug promotion message if there are failures
-        if (passed != total) {
-            showCloudDebugPromotionMessageIfNeeded()
+            if (effectiveShards > 1) printShardsMessage(passed, total, suites)
+            if (analyze) TestAnalysisManager(apiUrl = apiUrl, apiKey = apiKey).runAnalysis(debugOutputPath)
+            if (passed == total) 0 else 1
         }
-
-        suites.mergeSummaries()?.saveReport()
-
-        if (effectiveShards > 1) printShardsMessage(passed, total, suites)
-        if (analyze) TestAnalysisManager(apiUrl = apiUrl, apiKey = apiKey).runAnalysis(debugOutputPath)
-        if (passed == total) 0 else 1
-    }
 
     private fun runShardSuite(
         effectiveShards: Int,
@@ -533,8 +539,11 @@ class TestCommand : Callable<Int> {
     }
 
     private fun selectPort(effectiveShards: Int): Int =
-        if (effectiveShards == 1) 7001
-        else (7001..7128).shuffled().find { port ->
+        if (effectiveShards == 1) {
+            val portToUse = (7001..7128).random()
+            logger.info("Port picked for usage: $portToUse")
+            portToUse
+        } else (7001..7128).shuffled().find { port ->
             usedPorts.putIfAbsent(port, true) == null
         } ?: error("No available ports found")
 
@@ -554,9 +563,11 @@ class TestCommand : Callable<Int> {
             }
 
         val startTime = System.currentTimeMillis()
-        Analytics.trackEvent(TestRunStartedEvent(
-            platform = device?.platform.toString()
-        ))
+        Analytics.trackEvent(
+            TestRunStartedEvent(
+                platform = device?.platform.toString()
+            )
+        )
 
         val resultSingle = TestRunner.runSingle(
             maestro = maestro,
@@ -604,11 +615,13 @@ class TestCommand : Callable<Int> {
     ): Triple<Int?, Int?, TestExecutionSummary> {
         val startTime = System.currentTimeMillis()
         val totalFlowCount = chunkPlans.sumOf { it.flowsToRun.size }
-        Analytics.trackEvent(WorkspaceRunStartedEvent(
-            flowCount = totalFlowCount,
-            platform = parent?.platform.toString(),
-            deviceCount = chunkPlans.size
-        ))
+        Analytics.trackEvent(
+            WorkspaceRunStartedEvent(
+                flowCount = totalFlowCount,
+                platform = parent?.platform.toString(),
+                deviceCount = chunkPlans.size
+            )
+        )
 
         val suiteResult = TestSuiteInteractor(
             maestro = maestro,
@@ -660,15 +673,15 @@ class TestCommand : Callable<Int> {
     }
 
     private fun getPassedOptionsDeviceIds(plan: ExecutionPlan): List<String> {
-      val arguments = if (allFlowsAreWebFlow(plan)) {
-        "chromium"
-      } else deviceId ?: parent?.deviceId
-      val deviceIds = arguments
-        .orEmpty()
-        .split(",")
-        .map { it.trim() }
-        .filter { it.isNotBlank() }
-      return deviceIds
+        val arguments = if (allFlowsAreWebFlow(plan)) {
+            "chromium"
+        } else deviceId ?: parent?.deviceId
+        val deviceIds = arguments
+            .orEmpty()
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        return deviceIds
     }
 
     private fun printExitDebugMessage() {
@@ -679,9 +692,9 @@ class TestCommand : Callable<Int> {
 
     private fun printShardsMessage(passedTests: Int, totalTests: Int, shardResults: List<TestExecutionSummary>) {
         val lines = listOf("Passed: $passedTests/$totalTests") +
-                shardResults.mapIndexed { _, result ->
-                    "[ ${result.suites.first().deviceName} ] - ${result.passedCount ?: 0}/${result.totalTests ?: 0}"
-                }
+            shardResults.mapIndexed { _, result ->
+                "[ ${result.suites.first().deviceName} ] - ${result.passedCount ?: 0}/${result.totalTests ?: 0}"
+            }
         PrintUtils.message(lines.joinToString("\n").box())
     }
 
@@ -709,22 +722,23 @@ class TestCommand : Callable<Int> {
         if (CiUtils.getCiProvider() != null) {
             return
         }
-        
+
         val promotionStateManager = PromotionStateManager()
         val today = LocalDate.now().toString()
-        
+
         // Don't show if already shown today
         if (promotionStateManager.getLastShownDate("fasterResults") == today) {
             return
         }
-        
+
         // Don't show if user has used cloud command within last 3 days
         if (promotionStateManager.wasCloudCommandUsedWithinDays(3)) {
             return
         }
-        
+
         val command = "maestro cloud app_file flows_folder/"
-        val message = "Get results faster by ${"executing flows in parallel".cyan()} on Maestro Cloud virtual devices. Run: \n${command.green()}"
+        val message =
+            "Get results faster by ${"executing flows in parallel".cyan()} on Maestro Cloud virtual devices. Run: \n${command.green()}"
         PrintUtils.info(message.greenBox())
         promotionStateManager.setLastShownDate("fasterResults", today)
     }
@@ -734,23 +748,32 @@ class TestCommand : Callable<Int> {
         if (CiUtils.getCiProvider() != null) {
             return
         }
-        
+
         val promotionStateManager = PromotionStateManager()
         val today = LocalDate.now().toString()
 
         // Don't show if already shown today
         if (promotionStateManager.getLastShownDate("debug") == today) {
-          return
+            return
         }
 
         // Don't show if user has used cloud command within last 3 days
         if (promotionStateManager.wasCloudCommandUsedWithinDays(3)) {
-          return
+            return
         }
-        
+
         val command = "maestro cloud app_file flows_folder/"
-        val message = "Debug tests faster by easy access to ${"test recordings, maestro logs, screenshots, and more".cyan()}.\n\nRun your flows on Maestro Cloud:\n${command.green()}"
+        val message =
+            "Debug tests faster by easy access to ${"test recordings, maestro logs, screenshots, and more".cyan()}.\n\nRun your flows on Maestro Cloud:\n${command.green()}"
         PrintUtils.info(message.greenBox())
         promotionStateManager.setLastShownDate("debug", today)
     }
+
+
+    private fun pickRandomFreePort(): Int {
+        ServerSocket(0).use { socket ->
+            return socket.localPort
+        }
+    }
+
 }
