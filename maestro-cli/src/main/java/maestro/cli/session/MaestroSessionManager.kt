@@ -21,23 +21,23 @@ package maestro.cli.session
 
 import dadb.Dadb
 import dadb.adbserver.AdbServer
+import device.SimctlIOSDevice
 import ios.LocalIOSDevice
 import ios.devicectl.DeviceControlIOSDevice
-import device.SimctlIOSDevice
 import ios.xctest.XCTestIOSDevice
 import maestro.Maestro
-import maestro.device.Device
 import maestro.cli.device.PickDeviceInteractor
 import maestro.cli.driver.DriverBuilder
 import maestro.cli.driver.RealIOSDeviceDriver
 import maestro.cli.util.PrintUtils
-import maestro.device.Platform
-import maestro.utils.CliInsights
 import maestro.cli.util.ScreenReporter
+import maestro.device.Device
+import maestro.device.Platform
 import maestro.drivers.AndroidDriver
 import maestro.drivers.IOSDriver
 import maestro.orchestra.WorkspaceConfig.PlatformConfiguration
 import maestro.orchestra.workspace.WorkspaceExecutionPlanner
+import maestro.utils.CliInsights
 import maestro.utils.TempFileHandler
 import org.slf4j.LoggerFactory
 import util.IOSDeviceType
@@ -46,9 +46,9 @@ import xcuitest.XCTestClient
 import xcuitest.XCTestDriverClient
 import xcuitest.installer.Context
 import xcuitest.installer.LocalXCTestInstaller
-import xcuitest.installer.LocalXCTestInstaller.*
+import xcuitest.installer.LocalXCTestInstaller.IOSDriverConfig
 import java.nio.file.Paths
-import java.util.UUID
+import java.util.*
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -88,7 +88,7 @@ object MaestroSessionManager {
             deviceIndex = deviceIndex,
         )
         val sessionId = UUID.randomUUID().toString()
-
+        SessionStore.heartbeat(sessionId, selectedDevice.platform)
         val heartbeatFuture = executor.scheduleAtFixedRate(
             {
                 try {
@@ -111,7 +111,7 @@ object MaestroSessionManager {
                 SessionStore.hasActiveSessions(
                     sessionId,
                     selectedDevice.platform
-                )
+                ) && SessionStore.isPortInUse(driverHostPort)
             },
             isStudio = isStudio,
             isHeadless = isHeadless,
@@ -120,6 +120,8 @@ object MaestroSessionManager {
             reinstallDriver = reinstallDriver,
             platformConfiguration = executionPlan?.workspaceConfig?.platform
         )
+        SessionStore.storePort(sessionId, driverHostPort)
+
         Runtime.getRuntime().addShutdownHook(thread(start = false) {
             heartbeatFuture.cancel(true)
             SessionStore.delete(sessionId, selectedDevice.platform)
@@ -372,15 +374,17 @@ object MaestroSessionManager {
                     snapshotKeyHonorModalViews = platformConfiguration?.ios?.snapshotKeyHonorModalViews
                 )
             }
+
             Device.DeviceType.SIMULATOR -> {
                 IOSDriverConfig(
                     prebuiltRunner = false,
-                    sourceDirectory =  "driver-iPhoneSimulator",
+                    sourceDirectory = "driver-iPhoneSimulator",
                     context = Context.CLI,
                     snapshotKeyHonorModalViews = platformConfiguration?.ios?.snapshotKeyHonorModalViews
                 )
             }
-             else -> throw UnsupportedOperationException("Unsupported device type $deviceType for iOS platform")
+
+            else -> throw UnsupportedOperationException("Unsupported device type $deviceType for iOS platform")
         }
 
         val tempFileHandler = TempFileHandler()
@@ -390,6 +394,7 @@ object MaestroSessionManager {
                 val deviceCtlDevice = DeviceControlIOSDevice(deviceId = device.identifier)
                 deviceCtlDevice
             }
+
             Device.DeviceType.SIMULATOR -> {
                 val simctlIOSDevice = SimctlIOSDevice(
                     deviceId = deviceId,
@@ -397,6 +402,7 @@ object MaestroSessionManager {
                 )
                 simctlIOSDevice
             }
+
             else -> throw UnsupportedOperationException("Unsupported device type $deviceType for iOS platform")
         }
 
